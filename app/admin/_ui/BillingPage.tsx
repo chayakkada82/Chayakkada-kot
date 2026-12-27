@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { UPI_CHANNELS, type Bill, type UpiChannel, type Coupon, type DiscountType, type OrderItem, type PayMethod } from "@/lib/types";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
+import { UPI_CHANNELS, type Bill, type HeldBill, type UpiChannel, type Coupon, type DiscountType, type OrderItem, type PayMethod } from "@/lib/types";
 import { checkCoupon, computeBill, couponStatus, mergeItems, round2, rupee } from "@/lib/money";
 import { useAdmin, whoIs, type FloorTab } from "./Store";
 import Catalog from "./Catalog";
@@ -36,19 +38,28 @@ const DEFAULT_GST = "18";
     everything as it was — it is only cleared when the bill is saved (or the cashier clears it). */
 type Draft = {
   mode: "tab" | "counter"; sel: string | null; lines: Line[]; name: string; phone: string; sig: string; coupon: string; mType: DiscountType; mVal: string; extra: string;
+  heldId: string | null; holds: number;
   isGst: boolean; gstPct: string; pay: PayMethod; received: string; splitCash: string; splitCard: string; splitUpi: string; upiVia: UpiChannel | ""; linkSent: boolean; lSel: string; lPts: string; addedGifts: string[];
 };
 let DRAFT: Draft | null = null;
 
 let seq = 0;
 const blank = (): Line => ({ key: ++seq, productId: null, name: "", price: "", qty: 1 });
+/** Moves the line counter past keys that came back from a held bill. */
+const seqPast = (keys: number[]) => {
+  seq = Math.max(seq, ...keys);
+};
+const filled = (l: Line) => !!l.name.trim() || Number(l.price) > 0;
+/** What a held bill keeps: the order and the customer. Payment is chosen again when it is resumed. */
+type HeldDraft = { lines: Line[]; name: string; phone: string; coupon: string; mType: DiscountType; mVal: string; extra: string; isGst: boolean };
 const linesOf = (f: FloorTab): Line[] => {
   const items = mergeItems(f.orders.filter((o) => o.status !== "cancelled").flatMap((o) => o.items));
   return items.length ? items.map((i) => ({ key: ++seq, productId: i.productId, name: i.name, price: String(i.price), qty: i.qty })) : [blank()];
 };
 
-export default function BillingPage({ sessionId }: { sessionId?: string }) {
-  const { s, floor, act, print, now, toast, printFormat } = useAdmin();
+export default function BillingPage({ sessionId, resumeId }: { sessionId?: string; resumeId?: string }) {
+  const router = useRouter();
+  const { s, floor, act, print, now, toast, printFormat, confirm } = useAdmin();
   const shop = s.settings.shopName;
   /* "Walk-ins only" and the ordering toggle both reduce POS to counter walk-ins.
      Either one on → the "Customer tab" mode and its tab picker drop out. */
@@ -84,6 +95,8 @@ export default function BillingPage({ sessionId }: { sessionId?: string }) {
   const [picking, setPicking] = useState(false); // "Pick from catalog" (multi-add) modal
   const [done, setDone] = useState<Bill | null>(null);
   const [joined, setJoined] = useState<Joined | null>(null); // a customer just added to loyalty: the welcome-message step
+  const [holds, setHolds] = useState(d?.holds ?? 0); // times this bill has been put on hold — kept for the admin's records only, never printed
+  const [heldId, setHeldId] = useState<string | null>(d?.heldId ?? null); // the held record this bill was resumed from
   const [addedGifts, setAddedGifts] = useState<string[]>(d?.addedGifts ?? []); // free gifts (by what entitles them) staff added to this bill
   const [busy, setBusy] = useState(false);
   // loyalty: a reward ("v:REF" voucher or "r:id" catalogue reward) and points to redeem
@@ -99,8 +112,8 @@ export default function BillingPage({ sessionId }: { sessionId?: string }) {
 
   // remember the bill as it is typed, so leaving this page and coming back doesn't lose it
   useEffect(() => {
-    DRAFT = { mode, sel, lines, name, phone, sig, coupon, mType, mVal, extra, isGst, gstPct, pay, received, splitCash, splitCard, splitUpi, upiVia, linkSent, lSel, lPts, addedGifts };
-  }, [mode, sel, lines, name, phone, sig, coupon, mType, mVal, extra, isGst, gstPct, pay, received, splitCash, splitCard, splitUpi, upiVia, linkSent, lSel, lPts, addedGifts]);
+    DRAFT = { mode, sel, lines, name, phone, sig, coupon, mType, mVal, extra, heldId, holds, isGst, gstPct, pay, received, splitCash, splitCard, splitUpi, upiVia, linkSent, lSel, lPts, addedGifts };
+  }, [mode, sel, lines, name, phone, sig, coupon, mType, mVal, extra, heldId, holds, isGst, gstPct, pay, received, splitCash, splitCard, splitUpi, upiVia, linkSent, lSel, lPts, addedGifts]);
 
   const f = mode === "tab" && sel ? floor.find((x) => x.session.id === sel) ?? null : null;
   const stale = f && sig && sigOf(f) !== sig;
@@ -128,6 +141,8 @@ export default function BillingPage({ sessionId }: { sessionId?: string }) {
     setLSel("");
     setLPts("");
     setAddedGifts([]);
+    setHeldId(null);
+    setHolds(0);
     if (!keepMode) setMode("counter");
   };
 
@@ -264,6 +279,7 @@ export default function BillingPage({ sessionId }: { sessionId?: string }) {
       cardAmount: splitCard,
       ...(upiUsed ? { upiChannel: via } : {}),
       ...loy.payload,
+      holds,
     }, { background: true });
     setBusy(false);
     if (!r.ok) {
@@ -275,8 +291,61 @@ export default function BillingPage({ sessionId }: { sessionId?: string }) {
     if (via === "print") print(<Receipt b={b} shop={shop} details={s.settings} fmt={fmt} showLoyalty={s.loyaltyEarn.display.receiptSummary} />);
     setSaveOpen(false);
     setDone(b);
+    if (heldId) void act("held.delete", { id: heldId }); // billed: it leaves the held list
     reset();
   };
+
+  /* ---------- hold ----------
+     Hold parks this bill on the server (so it survives a refresh and shows on every counter) and clears the screen for
+     the next customer. Resuming brings it back as an ordinary bill, billed whole. */
+  const filledLines = lines.filter(filled);
+  const holdNow = async (): Promise<boolean> => {
+    if (!filledLines.length || busy) return false;
+    const draft: HeldDraft = { lines: filledLines, name, phone, coupon, mType, mVal, extra, isGst };
+    setBusy(true); // a double tap must not park the same bill twice
+    const r = await act<HeldBill>("held.save", { id: heldId, customerName: name, customerPhone: phone, total: calc.total, itemCount: filledLines.reduce((a, l) => a + l.qty, 0), holds: holds + 1, draft });
+    setBusy(false);
+    if (!r.ok) return false;
+    toast({ kind: "ok", title: `On hold: ${name || phone || "Walk-in"}. Resume it from Held bills.` });
+    reset();
+    return true;
+  };
+  const resume = async (h: HeldBill) => {
+    if (h.id === heldId || busy) return;
+    if (filledLines.length) {
+      const ok = await confirm({ title: "Hold the bill on screen?", body: `To open ${h.customerName || h.customerPhone || "this held bill"}, the bill you're working on goes on hold first.`, ok: "Hold it & open" });
+      if (!ok || !(await holdNow())) return;
+    }
+    const dr = h.draft as Partial<HeldDraft>;
+    const ls: Line[] = Array.isArray(dr.lines) && dr.lines.length ? dr.lines : [blank()];
+    seqPast(ls.map((l) => l.key || 0)); // new lines must not reuse a resumed line's key
+    reset();
+    setMode("counter");
+    setLines(ls.map(({ key, productId, name, price, qty }) => ({ key, productId, name, price, qty })));
+    setName(dr.name ?? h.customerName);
+    setPhone(dr.phone ?? h.customerPhone);
+    setCoupon(dr.coupon ?? "");
+    setMType(dr.mType === "percent" ? "percent" : "amount");
+    setMVal(dr.mVal ?? "");
+    setExtra(dr.extra ?? "");
+    setIsGst(!!dr.isGst);
+    setHeldId(h.id);
+    setHolds(h.holds);
+  };
+  /* Arriving from the Held bills page (?resume=id): open that bill here, then tidy the address. */
+  const resumed = useRef(false);
+  useEffect(() => {
+    if (!resumeId || resumed.current) return;
+    resumed.current = true;
+    const h = s.held.find((x) => x.id === resumeId);
+    (async () => {
+      if (h) await resume(h);
+      else toast({ kind: "info", title: "That held bill is no longer there — it may have just been billed or deleted." });
+      router.replace("/admin/billing");
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resumeId]);
+  const otherHeld = s.held.filter((h) => h.id !== heldId).length;
 
   const couponOptions = s.coupons.filter((c) => couponStatus(c) === "active" || c.code === coupon);
 
@@ -764,9 +833,22 @@ export default function BillingPage({ sessionId }: { sessionId?: string }) {
             {problems.length > 0 && (items.length > 0 || mode === "tab") && <p className="rounded-xl bg-slate-50 px-3 py-2 text-[12.5px] text-slate-600">{problems[0]}</p>}
 
             <div className="space-y-2">
-              <Btn size="lg" kind="red" disabled={!ready} onClick={() => setSaveOpen(true)} className="w-full uppercase">
-                Save order
-              </Btn>
+              {heldId && <p className="text-center text-[11.5px] font-semibold text-amber-700">Resumed from Held bills — saving it removes it from the list.</p>}
+              <div className={cx("grid gap-2", mode === "counter" && "grid-cols-[auto_1fr]")}>
+                {mode === "counter" && (
+                  <Btn size="lg" icon="clock" disabled={busy || !filledLines.length} onClick={() => holdNow()} className="uppercase" title="Park this bill and start the next customer's">
+                    Hold
+                  </Btn>
+                )}
+                <Btn size="lg" kind="red" disabled={!ready} onClick={() => setSaveOpen(true)} className="w-full uppercase">
+                  Save order
+                </Btn>
+              </div>
+              {otherHeld > 0 && (
+                <Link href="/admin/held" className="block text-center text-[12px] font-bold text-amber-700 hover:underline">
+                  {otherHeld} bill{otherHeld === 1 ? "" : "s"} on hold — open Held bills
+                </Link>
+              )}
               {mode === "tab" && f && <p className="pt-1 text-center text-[11.5px] text-slate-400">Completing closes {whoIs(f.session)}&apos;s tab — their next order starts a fresh one.</p>}
             </div>
           </div>

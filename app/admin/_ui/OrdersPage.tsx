@@ -322,7 +322,16 @@ export default function OrdersPage() {
       <Modal
         open={!!bill}
         onClose={() => setBill(null)}
-        title={bill?.invoiceNo ?? ""}
+        title={
+          bill ? (
+            <span className="flex items-center gap-2">
+              {bill.invoiceNo}
+              {bill.holds > 0 && <Badge tone="amber">Held {bill.holds}×</Badge>}
+            </span>
+          ) : (
+            ""
+          )
+        }
         footer={
           bill && (
             <>

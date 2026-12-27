@@ -174,6 +174,8 @@ export const bills = pgTable(
     rewardName: text("reward_name"),
     rewardDiscount: money("reward_discount").notNull().default(0),
     pointsEarned: integer("points_earned").notNull().default(0),
+    /** times the bill was put on hold in Billing before it was saved — for the admin's records, never printed */
+    holds: integer("holds").notNull().default(0),
     /** the member's points just before and just after this bill (null on bills without a member) */
     loyaltyPrev: integer("loyalty_prev"),
     loyaltyBalance: integer("loyalty_balance"),
@@ -224,6 +226,19 @@ export const loginAttempts = pgTable("login_attempts", {
   key: text("key").primaryKey(),
   fails: integer("fails").notNull().default(0),
   lockedUntil: ms("locked_until").notNull().default(0),
+});
+
+/** Bills parked with Hold in Billing. `draft` is the Billing screen (items, customer, discounts) to resume from. */
+export const heldBills = pgTable("held_bills", {
+  id: text("id").primaryKey(),
+  customerName: text("customer_name").notNull().default(""),
+  customerPhone: text("customer_phone").notNull().default(""),
+  total: money("total").notNull().default(0),
+  itemCount: integer("item_count").notNull().default(0),
+  holds: integer("holds").notNull().default(1),
+  draft: jsonb("draft").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: ms("created_at").notNull(),
+  updatedAt: ms("updated_at").notNull(),
 });
 
 export const expenses = pgTable(
