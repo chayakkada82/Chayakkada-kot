@@ -14,7 +14,11 @@ const CACHE = "public, max-age=300, stale-while-revalidate=3600";
 export async function GET(req: Request) {
   const logo = await shopLogo().catch(() => "");
   const m = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/.exec(logo);
-  if (m) return new Response(Buffer.from(m[2], "base64"), { headers: { "Content-Type": m[1], "Cache-Control": CACHE } });
+  /* Links carrying ?v= change whenever the logo does, so they are kept for good; the bare tab icon is kept an hour.
+     Vercel's CDN holds the copy, so the logo is read from the database once, not once per visitor. */
+  const versioned = new URL(req.url).searchParams.has("v");
+  const cache = versioned ? "public, max-age=31536000, immutable" : CACHE;
+  if (m) return new Response(Buffer.from(m[2], "base64"), { headers: { "Content-Type": m[1], "Cache-Control": cache, "CDN-Cache-Control": versioned ? cache : "public, max-age=3600" } });
   if (/^https?:\/\//i.test(logo)) return Response.redirect(logo, 302);
   void FALLBACK; // the built-in picture is now the 8:2 logo
   return Response.redirect(new URL("/logo.png", req.url), 302);

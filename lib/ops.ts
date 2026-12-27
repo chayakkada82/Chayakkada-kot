@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, ilike, inArray, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, ilike, inArray, lte, ne, or, sql, getTableColumns } from "drizzle-orm";
 import { ApiError, mutate, read } from "./store";
 import { code, uid } from "./seed";
 import { TZ, checkCoupon, computeBill, round2, shopToday } from "./money";
@@ -74,7 +74,22 @@ export async function openSession(q: Q, phone: string): Promise<Session | null> 
    refresh is what made the app crawl, so the screens get a small link instead — the browser
    fetches the picture once and keeps it (the ?v= changes when the picture does). */
 const imgLink = (id: string, v: number, src: string) => (src.startsWith("data:") ? `/api/img/product/${id}?v=${v}` : src);
-const logoLink = (src: string) => (src.startsWith("data:") ? `/shop-logo?v=${src.length}` : src);
+/* `src` is the stored logo, or the "data:<fingerprint>" stand-in from settingsRow — either way a new logo gives a new link. */
+const logoLink = (src: string) => (src.startsWith("data:") ? `/shop-logo?v=${src.slice(5, 17) || src.length}` : src);
+
+/* Uploaded pictures are stored in the database as data URLs (a product photo can be ~4 MB). Loading them with every
+   product list and every settings read is what used up the database's monthly data allowance, so lists never load
+   them: a short stand-in takes their place, imgLink/logoLink turn it into a link, and the picture itself is fetched
+   once from /api/img/product/… or /shop-logo, where it is cached. */
+const { image: _image, ...productCols } = getTableColumns(products);
+void _image;
+const productRow = { ...productCols, image: sql<string>`case when ${products.image} like 'data:%' then 'data:' else ${products.image} end`.as("image") };
+const { logoUrl: _logo, ...settingsCols } = getTableColumns(settings);
+void _logo;
+const logoStandIn = sql<string>`case when ${settings.logoUrl} like 'data:%' then 'data:' || md5(${settings.logoUrl}) else ${settings.logoUrl} end`;
+const settingsRow = { ...settingsCols, logoUrl: logoStandIn.as("logo_url") };
+/** A product as screens receive it: an uploaded photo becomes its cached link. */
+const linked = <T extends { id: string; updatedAt: number; image: string }>(p: T): T => ({ ...p, image: imgLink(p.id, p.updatedAt, p.image) });
 
 export function menuOf(all: Product[], cfg: { enabled: boolean; earn: LoyaltyConfig["earn"] }): MenuItem[] {
   const order: string[] = [];
@@ -124,8 +139,8 @@ async function view(q: Q, phone: string): Promise<TabView> {
   const s = await openSession(q, phone);
   const sid = s?.id;
   const [all, st, list, closed, cps, member, lcfg] = await Promise.all([
-    q.select().from(products).orderBy(asc(products.createdAt), asc(products.id)),
-    first(q.select().from(settings).where(eq(settings.id, 1))),
+    q.select(productRow).from(products).orderBy(asc(products.createdAt), asc(products.id)),
+    first(q.select(settingsRow).from(settings).where(eq(settings.id, 1))),
     sid ? q.select().from(orders).where(eq(orders.sessionId, sid)).orderBy(asc(orders.createdAt), asc(orders.no)) : Promise.resolve([] as Order[]),
     !s && phone ? lastClose(q, phone) : Promise.resolve(null),
     s?.couponCode ? q.select().from(coupons) : Promise.resolve([]),
@@ -166,8 +181,8 @@ async function view(q: Q, phone: string): Promise<TabView> {
 }
 
 async function shopDetailsOf(q: Q): Promise<ShopDetails> {
-  const r = await first(q.select({ ownerName: settings.ownerName, location: settings.location, address: settings.address, email: settings.email, address2: settings.address2, whatsapp1: settings.whatsapp1, whatsapp2: settings.whatsapp2, customerCare: settings.customerCare, mapsUrl: settings.mapsUrl, logoUrl: settings.logoUrl }).from(settings).where(eq(settings.id, 1)));
-  return r ?? { ownerName: "", location: "", address: "", email: "", address2: "", whatsapp1: "", whatsapp2: "", customerCare: "", mapsUrl: "", logoUrl: "" };
+  const r = await first(q.select({ ownerName: settings.ownerName, location: settings.location, address: settings.address, email: settings.email, address2: settings.address2, whatsapp1: settings.whatsapp1, whatsapp2: settings.whatsapp2, customerCare: settings.customerCare, mapsUrl: settings.mapsUrl, logoUrl: logoStandIn }).from(settings).where(eq(settings.id, 1)));
+  return r ? { ...r, logoUrl: logoLink(r.logoUrl) } : { ownerName: "", location: "", address: "", email: "", address2: "", whatsapp1: "", whatsapp2: "", customerCare: "", mapsUrl: "", logoUrl: "" };
 }
 
 async function shopNameOf(q: Q) {
@@ -211,7 +226,7 @@ async function addOrder(tx: Tx, a: Args, opts: { fromCustomer: boolean }): Promi
   }
   if (!want.size) throw new ApiError("The order is empty.");
 
-  const found = await tx.select().from(products).where(inArray(products.id, [...want.keys()]));
+  const found = await tx.select(productRow).from(products).where(inArray(products.id, [...want.keys()]));
   const items: OrderItem[] = [];
   for (const [id, q] of want) {
     const p = found.find((x) => x.id === id);
@@ -300,7 +315,7 @@ export function applyCoupon(raw: unknown, couponRaw: unknown) {
 
 /** What the public payment page needs: who is being paid, and how. */
 export async function payPageInfo() {
-  const r = await first(db.select({ n: settings.shopName, logo: settings.logoUrl, id: settings.upiId, pn: settings.upiName, ph: settings.upiPhone, m: settings.upiQrMinutes, url: settings.publicUrl, q: settings.payShowQr, c: settings.payShowCopy, pp: settings.payShowPhone, ap: settings.payShowApps }).from(settings).where(eq(settings.id, 1)));
+  const r = await first(db.select({ n: settings.shopName, logo: logoStandIn, id: settings.upiId, pn: settings.upiName, ph: settings.upiPhone, m: settings.upiQrMinutes, url: settings.publicUrl, q: settings.payShowQr, c: settings.payShowCopy, pp: settings.payShowPhone, ap: settings.payShowApps }).from(settings).where(eq(settings.id, 1)));
   return { shopName: r?.n ?? "Cafe", logoUrl: logoLink(r?.logo ?? ""), upi: r?.id ? { id: r.id, name: r.pn || (r.n ?? "Cafe"), minutes: r.m ?? 5, phone: r.ph ?? "" } : null, publicUrl: (r?.url ?? "").replace(/\/+$/, ""), show: { qr: r?.q ?? true, copy: r?.c ?? true, phone: r?.pp ?? true, apps: r?.ap ?? true } };
 }
 
@@ -360,8 +375,8 @@ export function removeCoupon(raw: unknown) {
 export async function adminState(): Promise<AdminState> {
   const [m, st, prods, sess, ords, bls, cps, us, exps, ecats, ings, btchs, rcps, sups, supInvs, apprs, lc, pcats, held] = await Promise.all([
     db.select().from(meta).where(eq(meta.id, 1)),
-    db.select().from(settings).where(eq(settings.id, 1)),
-    db.select().from(products).orderBy(asc(products.createdAt), asc(products.id)),
+    db.select(settingsRow).from(settings).where(eq(settings.id, 1)),
+    db.select(productRow).from(products).orderBy(asc(products.createdAt), asc(products.id)),
     db.select().from(sessions).orderBy(asc(sessions.openedAt), asc(sessions.id)),
     db.select().from(orders).orderBy(asc(orders.createdAt), asc(orders.no)),
     db.select().from(bills).orderBy(asc(bills.createdAt), asc(bills.id)),
@@ -658,7 +673,7 @@ async function saveFamily(tx: Tx, a: Args, role: string) {
   const names = rows.map((r) => str(r.name, 40).toLowerCase());
   if (names.some((n) => !n)) throw new ApiError("Give every variant a name.");
   if (new Set(names).size !== names.length) throw new ApiError("Two variants have the same name.");
-  const all = await tx.select().from(products);
+  const all = await tx.select(productRow).from(products);
   const mine = oldFamily ? all.filter((p) => p.family.toLowerCase() === oldFamily.toLowerCase()) : [];
   const keep = new Set(rows.map((r) => str(r.id, 40)).filter(Boolean));
   const out: Product[] = [];
@@ -707,20 +722,20 @@ async function saveProduct(tx: Tx, a: Args, role = "admin") {
     ...(role === "admin" && a.loyaltyPoints !== undefined ? { loyaltyPoints: optNum(a.loyaltyPoints) === null ? null : Math.max(0, Math.floor(num(a.loyaltyPoints))) } : {}),
   };
   const id = str(a.id, 40);
-  const dupe = (await tx.select().from(products)).find((p) => p.name.toLowerCase() === name.toLowerCase() && p.id !== id);
+  const dupe = (await tx.select(productRow).from(products)).find((p) => p.name.toLowerCase() === name.toLowerCase() && p.id !== id);
   if (dupe) throw new ApiError(`"${dupe.name}" already exists.`);
   if (id) {
-    const before = await must(tx.select().from(products).where(eq(products.id, id)), "Product");
-    const [p] = await tx.update(products).set({ ...fields, updatedAt: now }).where(eq(products.id, id)).returning();
+    const before = await must(tx.select(productRow).from(products).where(eq(products.id, id)), "Product");
+    const [p] = await tx.update(products).set({ ...fields, updatedAt: now }).where(eq(products.id, id)).returning(productRow);
     if (p.stock !== null) {
       if (before.stock === null && p.stock > 0) await logMove(tx, p, { type: "initial", note: "Stock tracking turned on" }, p.stock, p.stock, now);
       else if (before.stock !== null && p.stock !== before.stock) await logMove(tx, p, { type: "adjustment", note: "Edited in product form" }, p.stock - before.stock, p.stock, now);
     }
-    return p;
+    return linked(p);
   }
-  const [p] = await tx.insert(products).values({ id: uid(), ...fields, createdAt: now, updatedAt: now }).returning();
+  const [p] = await tx.insert(products).values({ id: uid(), ...fields, createdAt: now, updatedAt: now }).returning(productRow);
   if (p.stock) await logMove(tx, p, { type: "initial", note: "Opening stock" }, p.stock, p.stock, now);
-  return p;
+  return linked(p);
 }
 
 async function saveCoupon(tx: Tx, a: Args) {
@@ -770,7 +785,7 @@ export function couponForPage(raw: unknown) {
     if (!cc) return null;
     const cp = await first(q.select().from(coupons).where(eq(coupons.code, cc)));
     if (!cp) return null;
-    const shop = await first(q.select({ n: settings.shopName, logoUrl: settings.logoUrl }).from(settings).where(eq(settings.id, 1)));
+    const shop = await first(q.select({ n: settings.shopName, logoUrl: logoStandIn }).from(settings).where(eq(settings.id, 1)));
     return { coupon: { code: cp.code, percent: cp.percent, minOrder: cp.minOrder, expiresAt: cp.expiresAt, restricted: cp.restricted, audience: cp.audience, active: cp.active, limit: cp.limit, used: cp.used }, shopName: shop?.n ?? "Cafe", logoUrl: logoLink(shop?.logoUrl ?? "") };
   });
 }
@@ -1012,7 +1027,7 @@ async function describeTarget(tx: Tx, op: string, id: string): Promise<{ name: s
       return { name: r.name, before: plain(r) };
     }
     case "product.save": {
-      const r = await must(tx.select().from(products).where(eq(products.id, id)), "Product");
+      const r = await must(tx.select(productRow).from(products).where(eq(products.id, id)), "Product");
       return { name: r.name, before: plain(r) };
     }
     case "bill.edit": {
@@ -1365,7 +1380,7 @@ export async function runOp(tx: Tx, op: string, a: Args, role: string): Promise<
       case "product.save":
         return saveProduct(tx, a, role);
       case "product.delete": {
-        const p = await must(tx.select().from(products).where(eq(products.id, id)), "Product");
+        const p = await must(tx.select(productRow).from(products).where(eq(products.id, id)), "Product");
         await removeProduct(tx, p);
         return null;
       }
@@ -1383,12 +1398,12 @@ export async function runOp(tx: Tx, op: string, a: Args, role: string): Promise<
           const [hit] = await moveStock(tx, new Map([[id, delta]]), { type, note: note || fallback[type] }, now);
           if (hit && hit.new_stock !== null) return { id: hit.id, stock: hit.new_stock };
         }
-        const p = await must(tx.select().from(products).where(eq(products.id, id)), "Product");
+        const p = await must(tx.select(productRow).from(products).where(eq(products.id, id)), "Product");
         let stock: number | null;
         if (a.set === null) stock = null;
         else if (a.set !== undefined) stock = int(a.set, 0, 999999, 0);
         else stock = Math.max(0, (p.stock ?? 0) + int(a.delta, -99999, 99999, 0));
-        const [u] = await tx.update(products).set({ stock, updatedAt: now }).where(eq(products.id, p.id)).returning();
+        const [u] = await tx.update(products).set({ stock, updatedAt: now }).where(eq(products.id, p.id)).returning(productRow);
         const note = str(a.note, 120);
         if (stock !== null && stock !== (p.stock ?? 0)) {
           const diff = stock - (p.stock ?? 0);
@@ -1398,7 +1413,7 @@ export async function runOp(tx: Tx, op: string, a: Args, role: string): Promise<
           const fallback = { initial: "Stock tracking turned on", added: "Stock added", removed: "Stock removed", adjustment: "Stock corrected" } as Record<string, string>;
           await logMove(tx, u, { type, note: note || fallback[type] }, diff, stock, now);
         }
-        return u;
+        return linked(u);
       }
       case "category.rename": {
         const from = str(a.from, 40);
@@ -1427,9 +1442,9 @@ export async function runOp(tx: Tx, op: string, a: Args, role: string): Promise<
       case "product.family.save":
         return saveFamily(tx, a, role);
       case "product.toggle": {
-        const p = await must(tx.select().from(products).where(eq(products.id, id)), "Product");
-        const [u] = await tx.update(products).set({ active: !p.active, updatedAt: now }).where(eq(products.id, p.id)).returning();
-        return u;
+        const p = await must(tx.select(productRow).from(products).where(eq(products.id, id)), "Product");
+        const [u] = await tx.update(products).set({ active: !p.active, updatedAt: now }).where(eq(products.id, p.id)).returning(productRow);
+        return linked(u);
       }
 
       /* ---------- raw ingredients (sugar, milk, flour…) ---------- */
@@ -1578,7 +1593,7 @@ export async function runOp(tx: Tx, op: string, a: Args, role: string): Promise<
           const pid = str(r?.productId, 40);
           const q = Math.floor(num(r?.qty));
           if (!pid || !(q > 0)) continue;
-          const prod = await must(tx.select().from(products).where(eq(products.id, pid)), "Product");
+          const prod = await must(tx.select(productRow).from(products).where(eq(products.id, pid)), "Product");
           made.push({ prod, qty: q, note: str(r?.note, 160) });
         }
         if (!want.length && !made.length) throw new ApiError("Add at least one ingredient or inventory item to the batch.");

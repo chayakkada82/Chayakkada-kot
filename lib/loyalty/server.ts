@@ -1101,7 +1101,7 @@ export async function walletView(tokenRaw: unknown) {
   const now = Date.now();
   const cfg = await getConfig(q);
   const [shop, ledger, vouchers, rewards, lots, history] = await Promise.all([
-    first(q.select({ n: settings.shopName, logo: settings.logoUrl }).from(settings).where(eq(settings.id, 1))),
+    first(q.select({ n: settings.shopName, logo: sql<string>`case when ${settings.logoUrl} like 'data:%' then 'data:' || md5(${settings.logoUrl}) else ${settings.logoUrl} end` }).from(settings).where(eq(settings.id, 1))), // never the logo itself — see productRow in ops.ts
     q.select().from(loyaltyLedger).where(eq(loyaltyLedger.customerId, c.id)).orderBy(desc(loyaltyLedger.createdAt)).limit(50),
     q.select().from(loyaltyVouchers).where(eq(loyaltyVouchers.customerId, c.id)).orderBy(desc(loyaltyVouchers.issuedAt)).limit(30),
     q.select().from(loyaltyRewards).where(eq(loyaltyRewards.active, true)),
@@ -1111,7 +1111,7 @@ export async function walletView(tokenRaw: unknown) {
   const lapsed = lots.filter((l) => (l.expiresAt ?? Infinity) < now).reduce((a, l) => a + l.remaining, 0);
   return {
     shopName: shop?.n ?? "Cafe",
-    logoUrl: shop?.logo?.startsWith("data:") ? `/shop-logo?v=${shop.logo.length}` : shop?.logo ?? "",
+    logoUrl: shop?.logo?.startsWith("data:") ? `/shop-logo?v=${shop.logo.slice(5, 17)}` : shop?.logo ?? "",
     config: cfg,
     customer: { code: c.code, name: c.name, tier: c.tier, available: c.available - lapsed, lifetime: c.lifetime, redeemed: c.redeemed, expired: c.expired, stamps: c.stamps, referralCode: c.referralCode, status: c.status, createdAt: c.createdAt },
     ledger: ledger.map((l) => ({ id: l.id, type: l.type, points: l.points, description: l.description, invoiceNo: l.invoiceNo, createdAt: l.createdAt })),
